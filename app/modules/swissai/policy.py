@@ -25,6 +25,7 @@ class PoolSettings(BaseModel):
     first_byte_timeout_seconds: float = Field(30, ge=0.05, le=600)
     admission_timeout_seconds: float = Field(10, ge=0, le=300)
     max_queue_size: int = Field(128, ge=0, le=10000)
+    max_upstream_attempts: int = Field(3, ge=1, le=64)
 
     @model_validator(mode="after")
     def single_key_is_explicit(self):

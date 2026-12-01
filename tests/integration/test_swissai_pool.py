@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Literal, NotRequired, TypedDict
 
 import pytest
@@ -209,6 +210,48 @@ async def test_all_keys_fail_attempt_budget(pool):
     assert len(calls) == 3
     assert len({auth for auth, _, _ in calls}) == 3
     assert await lease_count() == 0
+
+
+async def test_attempt_budget_is_configurable(pool):
+    client, _, calls, state = pool
+    await repo.save_pool_settings(PoolSettings(max_upstream_attempts=2))
+    state["statuses"] = [503] * 5
+    response = await client.post("/v1/completions", json={"model": "Apertus-test", "prompt": "hi"})
+    assert response.status_code == 503
+    assert len(calls) == 2
+    assert len({auth for auth, _, _ in calls}) == 2
+    assert await lease_count() == 0
+
+
+async def test_rate_limit_paces_rotations_but_not_the_last_attempt(pool, monkeypatch):
+    from app.modules.swissai import proxy as proxy_module
+
+    client, _, calls, state = pool
+    monkeypatch.setattr(proxy_module, "RATE_LIMIT_RETRY_PACING_SECONDS", 0.2)
+    state["statuses"] = [429, 429, 200]
+    started = time.monotonic()
+    response = await client.post("/v1/chat/completions", json={"model": "Apertus-test", "messages": []})
+    elapsed = time.monotonic() - started
+    assert response.status_code == 200, response.text
+    assert len(calls) == 3
+    # Two paced rotations must each wait the configured beat before the next key.
+    assert elapsed >= 0.4, elapsed
+
+
+async def test_rate_limit_final_failure_does_not_pace(pool, monkeypatch):
+    from app.modules.swissai import proxy as proxy_module
+
+    client, _, calls, state = pool
+    monkeypatch.setattr(proxy_module, "RATE_LIMIT_RETRY_PACING_SECONDS", 5.0)
+    state["statuses"] = [429, 429, 429]
+    started = time.monotonic()
+    response = await client.post("/v1/chat/completions", json={"model": "Apertus-test", "messages": []})
+    elapsed = time.monotonic() - started
+    assert response.status_code == 429
+    assert len(calls) == 3
+    # The two inter-attempt rotations each pace, but the final 429 has no next
+    # attempt to earn, so it must surface without a third wait.
+    assert 10.0 <= elapsed < 14.5, elapsed
 
 
 async def test_first_byte_timeout_rotates_before_commit(pool):

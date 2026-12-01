@@ -44,6 +44,10 @@ MAX_BODY = 32 * 1024 * 1024
 MAX_RESPONSE = 64 * 1024 * 1024
 MAX_ERROR = 64 * 1024
 SAFE_HEADERS = {"accept", "content-type", "idempotency-key", "openai-beta"}
+# A 429 usually means the upstream burst window is saturated, often across keys
+# sharing the same egress. Rotating instantly burns the next key inside that
+# same window; give it a beat to clear before the next attempt.
+RATE_LIMIT_RETRY_PACING_SECONDS = 2.5
 
 
 class Rejected(Exception):
@@ -268,8 +272,9 @@ class SwissAIResponse(Response):
     async def _dispatch(self, scope, receive, send, deadline):
         excluded: set[str] = set()
         last: tuple[int, dict, str | None] | None = None
-        # At most three distinct keys; single-key debugging never rotates.
-        max_attempts = 1 if self.owner or self.config.strategy == "single_key" else 3
+        # Single-key debugging never rotates; otherwise try up to the
+        # configured number of distinct keys before surfacing the failure.
+        max_attempts = 1 if self.owner or self.config.strategy == "single_key" else self.config.max_upstream_attempts
         for index in range(1, max_attempts + 1):
             selected = await self._admit(excluded, deadline)
             if selected is None:
@@ -341,6 +346,14 @@ class SwissAIResponse(Response):
                     self.error = failure.reason
                     if not failure.retry:
                         break
+                    if failure.reason == "rate_limited" and failure.cooldown and index < max_attempts:
+                        # The next key would hit the same saturated upstream
+                        # burst window that just rejected this one. Give the
+                        # window a beat to clear, bounded by the request
+                        # deadline, instead of burning keys inside one second.
+                        pause = min(failure.cooldown, RATE_LIMIT_RETRY_PACING_SECONDS)
+                        if self._clock.monotonic() + pause < deadline:
+                            await self._scheduler.sleep(pause)
                     continue
                 self.error = None
                 if self.stream:
