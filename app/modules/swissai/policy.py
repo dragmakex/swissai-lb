@@ -22,6 +22,7 @@ class PoolSettings(BaseModel):
     strategy: Literal["least_inflight", "round_robin", "fill_first", "single_key"] = "least_inflight"
     single_key_id: str | None = None
     default_max_concurrency: int = Field(4, ge=1, le=1000)
+    requests_per_minute_per_key: int = Field(15, ge=1, le=100000)
     first_byte_timeout_seconds: float = Field(30, ge=0.05, le=600)
     admission_timeout_seconds: float = Field(10, ge=0, le=300)
     max_queue_size: int = Field(128, ge=0, le=10000)

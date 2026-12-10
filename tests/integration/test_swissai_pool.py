@@ -223,6 +223,19 @@ async def test_attempt_budget_is_configurable(pool):
     assert await lease_count() == 0
 
 
+async def test_per_key_rpm_limit_waits_instead_of_sending_an_over_limit_attempt(pool):
+    client, _, calls, _ = pool
+    await repo.save_pool_settings(PoolSettings(requests_per_minute_per_key=1, admission_timeout_seconds=0.1))
+    request = {"model": "Apertus-test", "messages": []}
+    for _ in range(3):
+        response = await client.post("/v1/chat/completions", json=request)
+        assert response.status_code == 200, response.text
+    response = await client.post("/v1/chat/completions", json=request)
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "local_capacity_exhausted"
+    assert len(calls) == 3
+
+
 async def test_rate_limit_paces_rotations_but_not_the_last_attempt(pool, monkeypatch):
     from app.modules.swissai import proxy as proxy_module
 

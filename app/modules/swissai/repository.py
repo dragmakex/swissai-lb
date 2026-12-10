@@ -26,14 +26,12 @@ from app.db.models import (
 from app.db.session import get_background_session, sqlite_writer_section
 from app.modules.swissai.policy import Failure, PoolSettings
 
-# SwissAI enforces a per-key request rate (currently 15/minute). The pool has
-# to budget that rate across the keys; in-flight leases alone still let a key
-# take a fast burst and then cool down for the rest of the upstream window.
-# Its limiter is a weighted fixed-minute window: the previous minute's count
-# contributes for the remaining overlap with the current minute. Counting only
-# the last 60 seconds here under-estimates that bucket and still produces 429s,
-# so mirror upstream's weighted calculation.
-KEY_REQUESTS_PER_MINUTE = 15
+# In-flight leases alone let a key take a fast burst and then cool down for the
+# rest of the upstream window, so admission also enforces the configured per-key
+# request budget. Upstream uses a weighted fixed-minute window: the previous
+# minute's count contributes for the remaining overlap with the current minute.
+# Counting only the last 60 seconds here under-estimates that bucket and still
+# produces 429s, so mirror its weighted calculation.
 KEY_RATE_WINDOW_SECONDS = 60
 
 
@@ -324,6 +322,7 @@ async def select_key(
             )
         }
         candidates = []
+        rate_excluded = False
         cooldowns = []
         for state in states:
             source = sources[state.source_id]
@@ -340,7 +339,8 @@ async def select_key(
                 continue
             current, previous = rate_counts.get(source.id, (0, 0))
             weighted_requests = int(previous or 0) * previous_weight + int(current or 0)
-            if weighted_requests + 1 > KEY_REQUESTS_PER_MINUTE:
+            if weighted_requests + 1 > config.requests_per_minute_per_key:
+                rate_excluded = True
                 continue
             candidates.append((source, state))
         usable = [
@@ -348,7 +348,10 @@ async def select_key(
         ]
         if not usable:
             await session.commit()
-            return None, bool(candidates), min(cooldowns) if cooldowns else None
+            # A configured local RPM ceiling is temporary capacity pressure,
+            # not an empty pool. Initial admission may wait for its window;
+            # retries retain their existing fail-over/surface semantics.
+            return None, bool(candidates) or (rate_excluded and not excluded), min(cooldowns) if cooldowns else None
 
         def score(pair):
             source, state = pair
